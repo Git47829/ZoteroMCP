@@ -4,13 +4,58 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use regex::Regex;
 use slug::slugify;
 use tracing::warn;
 
 use crate::error::{Result, ZoteroError};
-use crate::pdf::{SectionIndex, SectionIndexMap, TocEntry, TocSource};
+use crate::pdf::{SectionIndex, SectionIndexMap, TocEntry, TocSource, CACHE_SCHEMA_VERSION};
+
+/// HTML-comment sentinel emitted by the converter at each page boundary
+/// in the cached `.md`. Form: `<!--ZMCP_PAGE:N-->`, 1-based. Survives
+/// `clean_markdown` (line-keep rule) and pulldown-cmark (emitted as
+/// `Event::Html` and ignored by the heading walk). The splitter scans
+/// for these once per markdown file to build a `(byte_offset, page)`
+/// table for `page_at`.
+pub const PAGE_SENTINEL_PREFIX: &str = "<!--ZMCP_PAGE:";
+
+fn page_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<!--ZMCP_PAGE:(\d+)-->").expect("page marker regex"))
+}
+
+/// Scan the markdown once for `<!--ZMCP_PAGE:N-->` sentinels and
+/// return `(byte_offset_of_sentinel, page_number)` pairs in document
+/// order. Empty when the converter did not emit page metadata.
+pub fn extract_page_marks(md: &str) -> Vec<(usize, u32)> {
+    page_marker_re()
+        .captures_iter(md)
+        .filter_map(|cap| {
+            let m = cap.get(0)?;
+            let n: u32 = cap.get(1)?.as_str().parse().ok()?;
+            Some((m.start(), n))
+        })
+        .collect()
+}
+
+/// Page number containing `offset`, given a sorted marks table. Returns
+/// `None` when the table is empty (no page sentinels in the document).
+pub fn page_at(offset: usize, marks: &[(usize, u32)]) -> Option<u32> {
+    if marks.is_empty() {
+        return None;
+    }
+    let idx = marks.partition_point(|(o, _)| *o <= offset);
+    if idx == 0 {
+        // Offset lies before the first sentinel — assume page 1 (the
+        // converter places the first sentinel between pages 1 and 2).
+        Some(1)
+    } else {
+        Some(marks[idx - 1].1)
+    }
+}
 
 pub const BOILERPLATE_TITLES: &[&str] = &[
     "references",
@@ -59,9 +104,10 @@ pub fn build_section_map(
 }
 
 pub fn build_from_str(md: &str, bookmarks: &[TocEntry]) -> SectionIndexMap {
-    let sections = split_by_headings(md);
+    let marks = extract_page_marks(md);
+    let sections = split_by_headings(md, &marks);
     if !sections.is_empty() {
-        let sections = split_oversize(sections, SECTION_SPLIT_THRESHOLD, md);
+        let sections = split_oversize(sections, SECTION_SPLIT_THRESHOLD, md, &marks);
         let total_words = sections.iter().map(|s| s.word_count).sum();
         let source = if bookmarks.is_empty() {
             TocSource::MarkdownHeadings
@@ -73,15 +119,17 @@ pub fn build_from_str(md: &str, bookmarks: &[TocEntry]) -> SectionIndexMap {
             total_words,
             source,
             md_relpath: None,
+            schema_version: CACHE_SCHEMA_VERSION,
         };
     }
-    chunk_by_words(md)
+    chunk_by_words(md, &marks)
 }
 
 fn split_oversize(
     sections: Vec<SectionIndex>,
     threshold: usize,
     md: &str,
+    marks: &[(usize, u32)],
 ) -> Vec<SectionIndex> {
     let mut out = Vec::with_capacity(sections.len());
     for section in sections {
@@ -97,14 +145,18 @@ fn split_oversize(
         let total_chunks = chunk_ranges.len();
         for (i, (rel_start, rel_end, words)) in chunk_ranges.into_iter().enumerate() {
             let suffix = format!(" ({}/{})", i + 1, total_chunks);
+            let abs_start = slice_start + rel_start;
+            let abs_last = (slice_start + rel_end).saturating_sub(1).max(abs_start);
             out.push(SectionIndex {
                 id: format!("{}-{}", section.id, i + 1),
                 title: format!("{}{suffix}", section.title),
                 level: section.level,
                 word_count: words as u32,
                 chunk_index: i as u32,
-                byte_offset: (slice_start + rel_start) as u64,
+                byte_offset: abs_start as u64,
                 byte_len: (rel_end - rel_start) as u64,
+                start_page: page_at(abs_start, marks),
+                end_page: page_at(abs_last, marks),
             });
         }
     }
@@ -151,7 +203,7 @@ fn word_chunk_ranges(slice: &str, threshold: usize) -> Vec<(usize, usize, usize)
     out
 }
 
-fn split_by_headings(md: &str) -> Vec<SectionIndex> {
+fn split_by_headings(md: &str, marks: &[(usize, u32)]) -> Vec<SectionIndex> {
     // Only headings matter; disable every other feature to save cycles
     // and allocations in pulldown-cmark.
     let parser = Parser::new_ext(md, Options::empty());
@@ -177,6 +229,7 @@ fn split_by_headings(md: &str) -> Vec<SectionIndex> {
                         start,
                         end,
                         &mut id_counts,
+                        marks,
                     );
                 }
                 current_level = heading_to_u8(level);
@@ -206,6 +259,7 @@ fn split_by_headings(md: &str) -> Vec<SectionIndex> {
             start,
             md.len(),
             &mut id_counts,
+            marks,
         );
     }
     sections
@@ -220,6 +274,7 @@ fn flush_section(
     start: usize,
     end: usize,
     id_counts: &mut HashMap<String, u32>,
+    marks: &[(usize, u32)],
 ) {
     let trimmed_title = title.trim();
     if is_boilerplate(trimmed_title) {
@@ -239,6 +294,7 @@ fn flush_section(
     let base_id = slugify(trimmed_title);
     let id = uniquify(id_counts, if base_id.is_empty() { "section".to_string() } else { base_id });
     let words = count_words(body) as u32;
+    let last_byte = trimmed_end.saturating_sub(1).max(trimmed_start);
     out.push(SectionIndex {
         id,
         title: trimmed_title.to_string(),
@@ -247,6 +303,8 @@ fn flush_section(
         chunk_index: 0,
         byte_offset: trimmed_start as u64,
         byte_len: (trimmed_end - trimmed_start) as u64,
+        start_page: page_at(trimmed_start, marks),
+        end_page: page_at(last_byte, marks),
     });
 }
 
@@ -256,7 +314,7 @@ fn uniquify(counts: &mut HashMap<String, u32>, base: String) -> String {
     if *entry == 1 { base } else { format!("{base}-{entry}") }
 }
 
-fn chunk_by_words(md: &str) -> SectionIndexMap {
+fn chunk_by_words(md: &str, marks: &[(usize, u32)]) -> SectionIndexMap {
     let ranges = word_chunk_ranges(md, CHUNK_TARGET_WORDS);
     let total: usize = ranges.iter().map(|(_, _, w)| *w).sum();
     if ranges.is_empty() {
@@ -265,20 +323,26 @@ fn chunk_by_words(md: &str) -> SectionIndexMap {
             total_words: 0,
             source: TocSource::Chunked,
             md_relpath: None,
+            schema_version: CACHE_SCHEMA_VERSION,
         };
     }
     let n = ranges.len();
     let sections = ranges
         .into_iter()
         .enumerate()
-        .map(|(i, (s, e, w))| SectionIndex {
-            id: format!("part-{}", i + 1),
-            title: format!("Part {} of {}", i + 1, n),
-            level: 1,
-            word_count: w as u32,
-            chunk_index: i as u32,
-            byte_offset: s as u64,
-            byte_len: (e - s) as u64,
+        .map(|(i, (s, e, w))| {
+            let last = e.saturating_sub(1).max(s);
+            SectionIndex {
+                id: format!("part-{}", i + 1),
+                title: format!("Part {} of {}", i + 1, n),
+                level: 1,
+                word_count: w as u32,
+                chunk_index: i as u32,
+                byte_offset: s as u64,
+                byte_len: (e - s) as u64,
+                start_page: page_at(s, marks),
+                end_page: page_at(last, marks),
+            }
         })
         .collect();
     SectionIndexMap {
@@ -286,6 +350,7 @@ fn chunk_by_words(md: &str) -> SectionIndexMap {
         total_words: total as u32,
         source: TocSource::Chunked,
         md_relpath: None,
+        schema_version: CACHE_SCHEMA_VERSION,
     }
 }
 
@@ -320,6 +385,13 @@ pub fn clean_markdown(raw: &str) -> String {
         // Cheap path: drop nulls + lone integers in one walk.
         for line in raw.lines() {
             let trimmed = line.trim();
+            if trimmed.starts_with(PAGE_SENTINEL_PREFIX) {
+                // Always preserve page sentinels — they carry citation
+                // metadata for the splitter.
+                push_line_without_nulls(&mut out, line);
+                out.push('\n');
+                continue;
+            }
             if trimmed.parse::<u32>().is_ok() {
                 continue;
             }
@@ -329,10 +401,15 @@ pub fn clean_markdown(raw: &str) -> String {
         return out;
     }
 
-    // Heavy path: tally short lines, then drop the repeats.
+    // Heavy path: tally short lines, then drop the repeats. Page
+    // sentinels are excluded from the tally so they never fall under
+    // the repeated-header axe.
     let mut counts: HashMap<&str, u32> = HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with(PAGE_SENTINEL_PREFIX) {
+            continue;
+        }
         if !trimmed.is_empty() && trimmed.len() <= 40 {
             *counts.entry(trimmed).or_insert(0) += 1;
         }
@@ -347,6 +424,11 @@ pub fn clean_markdown(raw: &str) -> String {
     }
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with(PAGE_SENTINEL_PREFIX) {
+            push_line_without_nulls(&mut out, line);
+            out.push('\n');
+            continue;
+        }
         if trimmed.parse::<u32>().is_ok() {
             continue;
         }
@@ -433,7 +515,14 @@ of the experiment. Participants reported moderate fatigue.
 
     #[test]
     fn bookmarks_hint_sets_source() {
-        let hint = vec![TocEntry { id: "methods".into(), title: "Methods".into(), level: 1, word_estimate: 0 }];
+        let hint = vec![TocEntry {
+            id: "methods".into(),
+            title: "Methods".into(),
+            level: 1,
+            word_estimate: 0,
+            start_page: None,
+            end_page: None,
+        }];
         let map = build_from_str(SAMPLE, &hint);
         assert_eq!(map.source, TocSource::PdfBookmarks);
     }
@@ -478,6 +567,56 @@ of the experiment. Participants reported moderate fatigue.
         let cleaned = clean_markdown(&md);
         assert!(!cleaned.lines().any(|l| l.trim() == "42"));
         assert!(cleaned.contains("Real content here."));
+    }
+
+    #[test]
+    fn tracks_pages_across_sentinels() {
+        let md = "# Title\n\nIntro on page 1.\n\n<!--ZMCP_PAGE:2-->\n\n## Methods\n\nMethods on page 2.\nMore on page 2.\n\n<!--ZMCP_PAGE:3-->\n\nMore methods on page 3.\n\n## Results\n\n<!--ZMCP_PAGE:4-->\n\nResults on page 4.\n";
+        let map = build_from_str(md, &[]);
+        let title = map.sections.iter().find(|s| s.title == "Title").unwrap();
+        assert_eq!(title.start_page, Some(1));
+        assert!(matches!(title.end_page, Some(1) | Some(2)));
+        let methods = map.sections.iter().find(|s| s.title == "Methods").unwrap();
+        assert_eq!(methods.start_page, Some(2));
+        assert_eq!(methods.end_page, Some(3));
+        let results = map.sections.iter().find(|s| s.title == "Results").unwrap();
+        assert_eq!(results.start_page, Some(4));
+        assert_eq!(results.end_page, Some(4));
+    }
+
+    #[test]
+    fn page_at_returns_none_when_no_marks() {
+        assert_eq!(page_at(0, &[]), None);
+        assert_eq!(page_at(999, &[]), None);
+    }
+
+    #[test]
+    fn extract_page_marks_finds_all() {
+        let md = "alpha\n<!--ZMCP_PAGE:2-->\nbeta\n<!--ZMCP_PAGE:7-->\ngamma\n";
+        let marks = extract_page_marks(md);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].1, 2);
+        assert_eq!(marks[1].1, 7);
+        assert!(marks[0].0 < marks[1].0);
+    }
+
+    #[test]
+    fn clean_markdown_preserves_page_sentinels() {
+        // Cheap path
+        let md = "Real.\n<!--ZMCP_PAGE:5-->\nMore.\n";
+        let cleaned = clean_markdown(md);
+        assert!(cleaned.contains("<!--ZMCP_PAGE:5-->"));
+
+        // Heavy path: build a doc above the size threshold.
+        let mut big = String::new();
+        big.push_str("<!--ZMCP_PAGE:1-->\n");
+        for i in 0..(CLEAN_HEURISTIC_MIN_LINES + 10) {
+            big.push_str(&format!("Body line {i} unique.\n"));
+        }
+        big.push_str("<!--ZMCP_PAGE:2-->\n");
+        let cleaned = clean_markdown(&big);
+        assert!(cleaned.contains("<!--ZMCP_PAGE:1-->"));
+        assert!(cleaned.contains("<!--ZMCP_PAGE:2-->"));
     }
 
     #[test]

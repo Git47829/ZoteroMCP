@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 
 use crate::error::{Result, ZoteroError};
-use crate::pdf::{SectionIndex, SectionIndexMap};
+use crate::pdf::{SectionIndex, SectionIndexMap, CACHE_SCHEMA_VERSION};
 
 /// Sibling `.sections.json` path for a given PDF.
 pub fn section_map_path(pdf_path: &Path) -> PathBuf {
@@ -25,13 +25,26 @@ pub fn section_map_path(pdf_path: &Path) -> PathBuf {
 }
 
 /// Load the index. Returns `None` when the file is absent, malformed,
-/// or in the legacy full-content format (which is purged so the next
-/// call rebuilds via the converter).
+/// in the legacy full-content format, or has a `schema_version` older
+/// than `CACHE_SCHEMA_VERSION` (in all those cases the file is purged
+/// so the next call rebuilds via the converter).
 pub fn load_index(pdf_path: &Path) -> Option<SectionIndexMap> {
     let path = section_map_path(pdf_path);
     let bytes = std::fs::read(&path).ok()?;
     match serde_json::from_slice::<SectionIndexMap>(&bytes) {
-        Ok(map) => Some(map),
+        Ok(map) => {
+            if map.schema_version < CACHE_SCHEMA_VERSION {
+                warn!(
+                    ?path,
+                    found = map.schema_version,
+                    expected = CACHE_SCHEMA_VERSION,
+                    "section index is older than current schema; deleting"
+                );
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Some(map)
+        }
         Err(e) => {
             // Legacy full-content caches deserialize as the new format
             // too (extra `content` fields are ignored), so they end up
@@ -46,8 +59,12 @@ pub fn load_index(pdf_path: &Path) -> Option<SectionIndexMap> {
 
 pub fn save_index(pdf_path: &Path, map: &SectionIndexMap) -> Result<()> {
     let path = section_map_path(pdf_path);
+    // Stamp the current schema version on the way out, regardless of
+    // what the in-memory value was.
+    let mut to_write = map.clone();
+    to_write.schema_version = CACHE_SCHEMA_VERSION;
     // Compact JSON, not pretty — saves ~3-4× disk + parse cost.
-    let json = serde_json::to_vec(map)
+    let json = serde_json::to_vec(&to_write)
         .map_err(|e| ZoteroError::Cache(format!("serialize: {e}")))?;
     std::fs::write(&path, json).map_err(|e| ZoteroError::Cache(format!("write {path:?}: {e}")))
 }
@@ -105,6 +122,8 @@ mod tests {
                     chunk_index: 0,
                     byte_offset: 0,
                     byte_len: 13,
+                    start_page: Some(1),
+                    end_page: Some(1),
                 },
                 SectionIndex {
                     id: "methods".into(),
@@ -114,11 +133,14 @@ mod tests {
                     chunk_index: 0,
                     byte_offset: 13,
                     byte_len: 18,
+                    start_page: Some(2),
+                    end_page: Some(3),
                 },
             ],
             total_words: 7,
             source: TocSource::MarkdownHeadings,
             md_relpath: Some(md_rel.into()),
+            schema_version: CACHE_SCHEMA_VERSION,
         }
     }
 
@@ -166,11 +188,48 @@ mod tests {
                 chunk_index: 0,
                 byte_offset: 0,
                 byte_len: 0,
+                start_page: None,
+                end_page: None,
             }],
             total_words: 0,
             source: TocSource::PdfBookmarks,
             md_relpath: None,
+            schema_version: CACHE_SCHEMA_VERSION,
         };
         assert!(read_section(&pdf, &map, &map.sections[0]).is_err());
+    }
+
+    #[test]
+    fn legacy_cache_without_version_rebuilds() {
+        let (pdf, _) = tmp_paths("legacy");
+        let cache = section_map_path(&pdf);
+        // Hand-written legacy JSON: no schema_version, no page fields.
+        let legacy = serde_json::json!({
+            "sections": [{
+                "id": "x", "title": "X", "level": 1, "word_count": 0
+            }],
+            "total_words": 0,
+            "source": "markdown_headings",
+            "md_relpath": "x.md"
+        });
+        std::fs::write(&cache, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(load_index(&pdf).is_none());
+        assert!(!cache.exists(), "stale-version cache should be deleted");
+    }
+
+    #[test]
+    fn save_index_stamps_current_schema_version() {
+        let (pdf, md) = tmp_paths("stamp");
+        let md_rel = md.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&md, "body").unwrap();
+        // Caller hands us schema_version 0; save_index must stamp 1.
+        let mut map = fake_map(&md_rel);
+        map.schema_version = 0;
+        save_index(&pdf, &map).unwrap();
+        let loaded = load_index(&pdf).expect("should be readable after stamp");
+        assert_eq!(loaded.schema_version, CACHE_SCHEMA_VERSION);
+        assert_eq!(loaded.sections[0].start_page, Some(1));
+        std::fs::remove_file(section_map_path(&pdf)).ok();
+        std::fs::remove_file(&md).ok();
     }
 }

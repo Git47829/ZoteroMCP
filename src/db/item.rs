@@ -136,13 +136,14 @@ fn load_collection_names(conn: &Connection, item_id: i64) -> Result<Vec<String>>
 }
 
 /// Resolve the absolute filesystem path of the first PDF attachment of
-/// `parent_key`. Returns `None` when no attachment exists, the path field
-/// is empty, or the file is missing on disk.
-pub fn resolve_pdf_path(
+/// `parent_key` together with the 8-char Zotero attachment key. Returns
+/// `None` when no attachment exists, the path field is empty, or the
+/// file is missing on disk.
+pub fn resolve_pdf_and_attachment_key(
     conn: &Connection,
     config: &Config,
     parent_key: &str,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, String)>> {
     let Some(parent_id) = item_id_for_key(conn, parent_key)? else {
         return Ok(None);
     };
@@ -172,7 +173,22 @@ pub fn resolve_pdf_path(
         PathBuf::from(&path)
     };
 
-    Ok(candidate.exists().then_some(candidate))
+    if candidate.exists() {
+        Ok(Some((candidate, att_key)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Convenience wrapper for callers that only need the path. Prefer
+/// [`resolve_pdf_and_attachment_key`] when the attachment key is needed
+/// to build a citation link.
+pub fn resolve_pdf_path(
+    conn: &Connection,
+    config: &Config,
+    parent_key: &str,
+) -> Result<Option<PathBuf>> {
+    Ok(resolve_pdf_and_attachment_key(conn, config, parent_key)?.map(|(p, _)| p))
 }
 
 #[cfg(test)]
@@ -187,6 +203,7 @@ mod tests {
             storage_dir: PathBuf::from("/tmp/zotero-mcp-test-storage"),
             cache_dir: PathBuf::from("/tmp/zotero-mcp-test-storage"),
             converter: Converter::None,
+            cite_link_template: crate::config::DEFAULT_CITE_LINK_TEMPLATE.to_string(),
         }
     }
 

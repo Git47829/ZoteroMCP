@@ -159,13 +159,14 @@ Do not add `reqwest`, `dashmap`, or any HTTP client — all data is local.
 All config comes from environment variables. `config.rs` resolves them
 with `std::env::var`, falling back to defaults via `dirs::home_dir()`.
 
-| Variable          | Default                        | Notes                              |
-|-------------------|--------------------------------|------------------------------------|
-| `ZOTERO_DB_PATH`  | `~/Zotero/zotero.sqlite`       | Path to Zotero's SQLite database   |
-| `ZOTERO_STORAGE`  | `~/Zotero/storage`             | Directory containing item folders  |
-| `ZOTERO_CACHE_DIR`| same as `ZOTERO_STORAGE`       | Where .md and .sections.json go    |
-| `CONVERTER`       | `pymupdf4llm`                  | `marker`, `pymupdf4llm`, or `none` |
-| `RUST_LOG`        | `warn`                         | Tracing filter                     |
+| Variable                    | Default                        | Notes                                                                 |
+|-----------------------------|--------------------------------|-----------------------------------------------------------------------|
+| `ZOTERO_DB_PATH`            | `~/Zotero/zotero.sqlite`       | Path to Zotero's SQLite database                                      |
+| `ZOTERO_STORAGE`            | `~/Zotero/storage`             | Directory containing item folders                                     |
+| `ZOTERO_CACHE_DIR`          | same as `ZOTERO_STORAGE`       | Where .md and .sections.json go                                       |
+| `CONVERTER`                 | `pymupdf4llm`                  | `marker`, `pymupdf4llm`, or `none`                                    |
+| `ZOTERO_CITE_LINK_TEMPLATE` | `zotero://open-pdf/library/items/{attachment_key}?page={page}` | Citation URL template; supports `{attachment_key}` and `{page}` placeholders |
+| `RUST_LOG`                  | `warn`                         | Tracing filter                                                        |
 
 `Config` is a plain struct derived with `Debug`. Construct it once in
 `main.rs` and pass it around in `AppState`.
@@ -330,11 +331,29 @@ Output:
   key: String,
   section_id: String,
   title: String,
-  content: String,      // Markdown text
+  content: String,            // Markdown text with inline citation links
   word_count: u32,
   total_sections: u32,
+  attachment_key: String,     // 8-char Zotero attachment key
+  start_page: u32?,           // 1-based; omitted when unknown
+  end_page: u32?,             // 1-based; omitted when unknown
+  cite_link: String?,         // resolved URL for start_page
 }
 ```
+
+The returned `content` has every `<!--ZMCP_PAGE:N-->` sentinel rewritten
+to a clickable markdown link of the form `[p.N](<cite_link>)`, where
+`<cite_link>` is built from `ZOTERO_CITE_LINK_TEMPLATE`. With the default
+template, clicking opens the PDF in Zotero's reader at the cited page.
+
+The response also includes `cite_markdown`, a ready-to-paste clickable
+markdown of the form `[<Section Title> (p.N)](<cite_link>)` (or
+`p.N–M` for multi-page sections). Server-level `instructions` tell the
+model to paste this verbatim whenever it cites the section, so the user
+sees a clickable Zotero deep link rather than just a key.
+
+`get_toc` mirrors the same convention: every entry carries `cite_link`
+and `cite_markdown` when page data is known.
 
 If the section exceeds `max_words`, truncate and append a note:
 `"\n\n[Truncated at {max_words} words. Call get_section again with the same section_id — this section continues.]"`
@@ -356,6 +375,38 @@ is unavailable. Return `Vec<TocEntry>` in document order.
 
 If lopdf returns any error (encrypted, corrupted, no outline), log a
 `tracing::warn!` and return `Ok(vec![])` — never propagate the error.
+
+### Page sentinels for citations
+
+Both converters now emit per-page markers into the cached `.md` file
+so the splitter can attach a page range to every `SectionIndex`:
+
+```
+<!--ZMCP_PAGE:N-->
+```
+
+- 1-based page numbers, matching Zotero's reader.
+- HTML comment so markdown renderers ignore it, pulldown-cmark emits it
+  as `Event::Html` (outside any heading), and `clean_markdown` is
+  explicitly allowlisted to preserve them.
+- `pymupdf4llm` is invoked with `page_chunks=True`; we glue the chunks
+  back together with a sentinel before each page's text.
+- `marker` is invoked with `--paginate_output`; the `{N}-----...`
+  separators marker writes are post-processed into sentinels by
+  `normalize_marker_page_breaks` in `pdf/converter.rs`.
+- The Zotero `fulltextContent` fallback has no page boundaries, so
+  `start_page`/`end_page` stay `None` for that source.
+
+### Cache schema version
+
+`SectionIndexMap` carries a `schema_version: u32` field. Current
+version is `CACHE_SCHEMA_VERSION = 1` (defined in `src/pdf/mod.rs`).
+`cache::load_index` deletes any cache with `schema_version <
+CACHE_SCHEMA_VERSION` and returns `None`, forcing the next call to
+rebuild via the converter and pick up page sentinels. Pre-citation
+caches will therefore be regenerated once on first access — this is
+intentional and documented; bump the constant when a future format
+change invalidates v1 caches.
 
 ### `pdf/converter.rs`
 

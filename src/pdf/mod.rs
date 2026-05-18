@@ -33,6 +33,10 @@ pub struct TocEntry {
     pub title: String,
     pub level: u8,
     pub word_estimate: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_page: Option<u32>,
 }
 
 /// Persisted per-section metadata. Content lives in the sibling `.md`
@@ -52,7 +56,19 @@ pub struct SectionIndex {
     pub byte_offset: u64,
     #[serde(default)]
     pub byte_len: u64,
+    /// 1-based PDF page on which this section starts. `None` when the
+    /// converter produced no page sentinels (e.g. bookmark-only ToC or
+    /// Zotero `fulltextContent` fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_page: Option<u32>,
+    /// 1-based PDF page on which this section ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_page: Option<u32>,
 }
+
+/// Current cache schema. Bump when a change invalidates older caches.
+/// v1 = adds page-tracking sentinels and start/end_page fields.
+pub const CACHE_SCHEMA_VERSION: u32 = 1;
 
 /// Cache file format. Tiny (~kB) — holds only structure + offsets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +81,11 @@ pub struct SectionIndexMap {
     /// content has been extracted yet (bookmark-only ToC).
     #[serde(default)]
     pub md_relpath: Option<String>,
+    /// Cache schema version. Loaders treat `< CACHE_SCHEMA_VERSION` as
+    /// stale and rebuild. Defaults to 0 for indices written before the
+    /// field existed.
+    #[serde(default)]
+    pub schema_version: u32,
 }
 
 impl SectionIndexMap {
@@ -76,6 +97,8 @@ impl SectionIndexMap {
                 title: s.title.clone(),
                 level: s.level,
                 word_estimate: s.word_count,
+                start_page: s.start_page,
+                end_page: s.end_page,
             })
             .collect()
     }

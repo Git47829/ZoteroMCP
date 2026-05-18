@@ -16,10 +16,13 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use crate::config::Converter;
-use crate::db::item::resolve_pdf_path;
+use crate::db::item::resolve_pdf_and_attachment_key;
 use crate::db::search::{item_id_for_key, scalar_field};
 use crate::pdf::bookmarks::{BookmarkOutcome, OutlineProbe, MAX_PDF_BYTES};
-use crate::pdf::{bookmarks, cache, converter, splitter, SectionIndex, SectionIndexMap, TocSource};
+use crate::pdf::{
+    bookmarks, cache, converter, splitter, SectionIndex, SectionIndexMap, TocSource,
+    CACHE_SCHEMA_VERSION,
+};
 use crate::tools::AppState;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -36,12 +39,14 @@ pub fn handle(state: &Arc<AppState>, input: TocInput) -> Value {
         .and_then(|id| scalar_field(&conn, id, "title").ok().flatten())
         .unwrap_or_default();
 
-    let pdf = match resolve_pdf_path(&conn, &state.config, &input.key) {
-        Ok(Some(p)) => p,
+    let (pdf, attachment_key) = match resolve_pdf_and_attachment_key(&conn, &state.config, &input.key) {
+        Ok(Some(pair)) => pair,
         Ok(None) => return missing_pdf_response(&input.key, &title, TocSource::NoPdf),
         Err(e) => return json!({"error": e.to_string()}),
     };
     drop(conn);
+
+    let template = state.config.cite_link_template.clone();
 
     if !pdf.exists() {
         return missing_pdf_response(&input.key, &title, TocSource::FileMissing);
@@ -49,7 +54,7 @@ pub fn handle(state: &Arc<AppState>, input: TocInput) -> Value {
 
     // 1. cached index (structural-only OK for get_toc)
     if let Some(map) = cache::load_index(&pdf) {
-        return toc_response(&input.key, &title, &map);
+        return toc_response(&input.key, &title, &map, &attachment_key, &template);
     }
 
     // 2. big PDFs: skip lopdf entirely; prefer Zotero's pre-indexed fulltext.
@@ -58,7 +63,7 @@ pub fn handle(state: &Arc<AppState>, input: TocInput) -> Value {
     if is_big {
         if let Some(map) = fulltext_index(&pdf, state, &input.key) {
             persist(&pdf, &map);
-            return toc_response(&input.key, &title, &map);
+            return toc_response(&input.key, &title, &map, &attachment_key, &template);
         }
         return missing_pdf_response(&input.key, &title, TocSource::TooLarge);
     }
@@ -68,7 +73,7 @@ pub fn handle(state: &Arc<AppState>, input: TocInput) -> Value {
     let outcome = {
         let _guard = state.bookmark_lock.lock().expect("bookmark mutex poisoned");
         if let Some(map) = cache::load_index(&pdf) {
-            return toc_response(&input.key, &title, &map);
+            return toc_response(&input.key, &title, &map, &attachment_key, &template);
         }
         bookmarks::section_map_from_bookmarks(&pdf)
     };
@@ -76,7 +81,7 @@ pub fn handle(state: &Arc<AppState>, input: TocInput) -> Value {
     match outcome {
         BookmarkOutcome::Map(structural) => {
             persist(&pdf, &structural);
-            toc_response(&input.key, &title, &structural)
+            toc_response(&input.key, &title, &structural, &attachment_key, &template)
         }
         BookmarkOutcome::Encrypted => {
             missing_pdf_response(&input.key, &title, TocSource::Encrypted)
@@ -84,14 +89,14 @@ pub fn handle(state: &Arc<AppState>, input: TocInput) -> Value {
         BookmarkOutcome::TooLarge => {
             if let Some(map) = fulltext_index(&pdf, state, &input.key) {
                 persist(&pdf, &map);
-                return toc_response(&input.key, &title, &map);
+                return toc_response(&input.key, &title, &map, &attachment_key, &template);
             }
             missing_pdf_response(&input.key, &title, TocSource::TooLarge)
         }
         BookmarkOutcome::NoOutline => {
             if let Some(map) = fulltext_index(&pdf, state, &input.key) {
                 persist(&pdf, &map);
-                return toc_response(&input.key, &title, &map);
+                return toc_response(&input.key, &title, &map, &attachment_key, &template);
             }
             json!({
                 "key": input.key,
@@ -193,10 +198,14 @@ fn fulltext_index(pdf: &Path, state: &Arc<AppState>, key: &str) -> Option<Sectio
             chunk_index: 0,
             byte_offset: 0,
             byte_len: len,
+            // Zotero's fulltextContent has no per-page offsets.
+            start_page: None,
+            end_page: None,
         }],
         total_words: words,
         source: TocSource::NoConverter,
         md_relpath: Some(md_name),
+        schema_version: CACHE_SCHEMA_VERSION,
     })
 }
 
@@ -226,14 +235,68 @@ fn persist(pdf: &Path, map: &SectionIndexMap) {
     }
 }
 
-fn toc_response(key: &str, title: &str, map: &SectionIndexMap) -> Value {
+fn toc_response(
+    key: &str,
+    title: &str,
+    map: &SectionIndexMap,
+    attachment_key: &str,
+    cite_link_template: &str,
+) -> Value {
+    let sections: Vec<Value> = map
+        .toc()
+        .into_iter()
+        .map(|entry| {
+            let cite_link = entry
+                .start_page
+                .map(|p| render_cite_link(cite_link_template, attachment_key, p));
+            let cite_markdown = cite_link.as_ref().map(|url| {
+                let page_part = match (entry.start_page, entry.end_page) {
+                    (Some(s), Some(e)) if e > s => format!("p.{s}–{e}"),
+                    (Some(s), _) => format!("p.{s}"),
+                    _ => String::new(),
+                };
+                if page_part.is_empty() {
+                    format!("[{}]({})", entry.title, url)
+                } else {
+                    format!("[{} ({})]({})", entry.title, page_part, url)
+                }
+            });
+            let mut v = json!({
+                "id": entry.id,
+                "title": entry.title,
+                "level": entry.level,
+                "word_estimate": entry.word_estimate,
+            });
+            if let Some(p) = entry.start_page {
+                v["start_page"] = json!(p);
+            }
+            if let Some(p) = entry.end_page {
+                v["end_page"] = json!(p);
+            }
+            if let Some(link) = cite_link {
+                v["cite_link"] = json!(link);
+            }
+            if let Some(md) = cite_markdown {
+                v["cite_markdown"] = json!(md);
+            }
+            v
+        })
+        .collect();
+
     json!({
         "key": key,
         "title": title,
         "source": map.source,
-        "sections": map.toc(),
+        "sections": sections,
         "total_words": map.total_words,
+        "attachment_key": attachment_key,
     })
+}
+
+fn render_cite_link(template: &str, attachment_key: &str, page: u32) -> String {
+    template
+        .replace("{attachment_key}", attachment_key)
+        .replace("{page}", &page.to_string())
 }
 
 fn missing_pdf_response(key: &str, title: &str, source: TocSource) -> Value {

@@ -68,6 +68,12 @@ fn run_marker(pdf: &Path, out_dir: &Path, expected_md: &Path) -> Result<ConvertO
         .arg(out_dir)
         .arg("--output_format")
         .arg("markdown")
+        // Emit per-page separators so we can rewrite them to ZMCP_PAGE
+        // sentinels for citation tracking. Older marker builds expose
+        // this as `--paginate_output`; if the binary does not recognise
+        // it, conversion fails and the user can switch CONVERTER to
+        // pymupdf4llm.
+        .arg("--paginate_output")
         .arg("--disable_image_extraction")
         .arg("--disable_multiprocessing")
         .arg("--disable_tqdm")
@@ -99,17 +105,77 @@ fn run_marker(pdf: &Path, out_dir: &Path, expected_md: &Path) -> Result<ConvertO
     } else {
         return Err(ZoteroError::Converter(format!("{bin} produced no .md")));
     };
+    if let Err(e) = normalize_marker_page_breaks(&final_path) {
+        warn!(path=?final_path, error=%e, "could not rewrite marker page breaks; page citations may be absent");
+    }
     Ok(ConvertOutcome { md_path: final_path })
+}
+
+/// Rewrite marker's `{N}-----...` page-break lines into the universal
+/// `<!--ZMCP_PAGE:N-->` sentinel format the splitter understands.
+/// In-place; tolerates files that contain no such markers.
+fn normalize_marker_page_breaks(md_path: &Path) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(md_path)?;
+    let mut out = String::with_capacity(raw.len());
+    let mut touched = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(page) = parse_marker_page_break(trimmed) {
+            out.push_str(&format!("<!--ZMCP_PAGE:{page}-->"));
+            out.push('\n');
+            touched = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if touched {
+        std::fs::write(md_path, out)?;
+    }
+    Ok(())
+}
+
+/// Recognise marker `--paginate_output` separators of the form
+/// `{N}---...---` (any run of dashes). Returns the 1-based page number.
+fn parse_marker_page_break(line: &str) -> Option<u32> {
+    let rest = line.strip_prefix('{')?;
+    let (num, tail) = rest.split_once('}')?;
+    let page: u32 = num.parse().ok()?;
+    let dashes = tail.trim_start();
+    if !dashes.is_empty() && dashes.chars().all(|c| c == '-') {
+        Some(page)
+    } else {
+        None
+    }
 }
 
 fn run_pymupdf4llm(pdf: &Path, md_path: &Path) -> Result<ConvertOutcome> {
     debug!(?pdf, ?md_path, "invoking pymupdf4llm");
+    // page_chunks=True returns List[Dict[text, metadata]] where
+    // metadata.page is the 0-based PDF page index. We rejoin chunks
+    // separated by a `<!--ZMCP_PAGE:N-->` HTML-comment sentinel that
+    // the splitter / section reader use for citation page tracking.
+    // 1-based page numbers match Zotero's reader UI.
     let script = format!(
-        "import pymupdf4llm, pathlib; pathlib.Path(r'{}').write_text(pymupdf4llm.to_markdown(r'{}'))",
-        md_path.display(),
-        pdf.display()
+        r#"import pymupdf4llm, pathlib
+chunks = pymupdf4llm.to_markdown(r'{pdf}', page_chunks=True)
+parts = []
+for c in chunks:
+    page = (c.get('metadata') or {{}}).get('page')
+    if page is None:
+        page = 0
+    parts.append(f"<!--ZMCP_PAGE:{{int(page)+1}}-->\n\n{{c.get('text','')}}")
+pathlib.Path(r'{md}').write_text("\n\n".join(parts))
+"#,
+        pdf = pdf.display(),
+        md = md_path.display(),
     );
-    let mut cmd = Command::new("python3");
+    // `ZOTERO_PYTHON` overrides the python binary used to run the
+    // pymupdf4llm conversion. PEP 668 prevents `pip install` against
+    // Homebrew-managed pythons, so users typically point this at a
+    // dedicated venv (e.g. ~/.local/share/zotero-mcp/venv/bin/python).
+    let bin = std::env::var("ZOTERO_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let mut cmd = Command::new(&bin);
     cmd.arg("-c")
         .arg(&script)
         .env("OMP_NUM_THREADS", "2")
@@ -117,7 +183,7 @@ fn run_pymupdf4llm(pdf: &Path, md_path: &Path) -> Result<ConvertOutcome> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = run_with_timeout(cmd, "python3")?;
+    let output = run_with_timeout(cmd, &bin)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!(stderr=%stderr, "pymupdf4llm failed");
@@ -175,4 +241,42 @@ fn run_with_timeout(mut cmd: Command, bin: &str) -> Result<TimedOutput> {
         let _ = s.read_to_end(&mut sink);
     }
     Ok(TimedOutput { status, stderr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_page_break_parses() {
+        assert_eq!(parse_marker_page_break("{1}------------"), Some(1));
+        assert_eq!(parse_marker_page_break("{42}--"), Some(42));
+        assert_eq!(parse_marker_page_break("{42} -----"), Some(42));
+    }
+
+    #[test]
+    fn non_page_break_lines_ignored() {
+        assert_eq!(parse_marker_page_break("regular text"), None);
+        assert_eq!(parse_marker_page_break("{1} not dashes"), None);
+        assert_eq!(parse_marker_page_break("{}-----"), None);
+        assert_eq!(parse_marker_page_break("{abc}-----"), None);
+        assert_eq!(parse_marker_page_break("{1}"), None);
+    }
+
+    #[test]
+    fn normalize_marker_rewrites_page_breaks() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("zmcp-marker-norm-{}.md", std::process::id()));
+        std::fs::write(
+            &p,
+            "head\n{1}------------\nbody1\n{2}------------\nbody2\n",
+        )
+        .unwrap();
+        normalize_marker_page_breaks(&p).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert!(out.contains("<!--ZMCP_PAGE:1-->"));
+        assert!(out.contains("<!--ZMCP_PAGE:2-->"));
+        assert!(!out.contains("{1}------------"));
+    }
 }

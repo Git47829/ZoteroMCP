@@ -10,7 +10,14 @@ pub struct Config {
     pub storage_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub converter: Converter,
+    /// Template for citation links emitted inside `get_section` content.
+    /// Supports two placeholders: `{attachment_key}` and `{page}`.
+    /// Default opens the PDF in the Zotero reader at the cited page.
+    pub cite_link_template: String,
 }
+
+pub const DEFAULT_CITE_LINK_TEMPLATE: &str =
+    "zotero://open-pdf/library/items/{attachment_key}?page={page}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Converter {
@@ -50,7 +57,12 @@ impl Config {
             .map(Converter::parse)
             .unwrap_or(Ok(Converter::PyMuPdf4Llm))?;
 
-        Ok(Self { db_path, storage_dir, cache_dir, converter })
+        let cite_link_template = std::env::var("ZOTERO_CITE_LINK_TEMPLATE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_CITE_LINK_TEMPLATE.to_string());
+
+        Ok(Self { db_path, storage_dir, cache_dir, converter, cite_link_template })
     }
 }
 

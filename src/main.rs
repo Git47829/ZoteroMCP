@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, Content, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::transport::stdio;
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt};
 use tracing_subscriber::EnvFilter;
@@ -66,7 +66,7 @@ impl ZoteroServer {
         Ok(structured(value))
     }
 
-    #[tool(description = "Return the table of contents for an item's PDF. Builds + caches a structural index on first call.")]
+    #[tool(description = "Return the table of contents for an item's PDF. Builds + caches a structural index on first call. Each section includes `cite_link` (zotero:// URL) and `cite_markdown` (pre-formatted `[Title (p.N)](url)` clickable link the model should paste verbatim when referring users to a chapter).")]
     async fn get_toc(
         &self,
         Parameters(input): Parameters<toc::TocInput>,
@@ -75,10 +75,11 @@ impl ZoteroServer {
         let value = tokio::task::spawn_blocking(move || toc::handle(&state, input))
             .await
             .map_err(|e| McpError::internal_error(format!("toc join: {e}"), None))?;
-        Ok(structured(value))
+        let text = render_toc_text(&value);
+        Ok(structured_with_text(value, text))
     }
 
-    #[tool(description = "Read one section of an item's PDF, identified by section_id from get_toc. Truncates at max_words (default 2000, cap 4000).")]
+    #[tool(description = "Read one section of an item's PDF, identified by section_id from get_toc. Truncates at max_words (default 2000, cap 4000). Response carries: (a) `inline_footnote` — a short clickable `[p.N](zotero://...)` link, (b) `cite_markdown` — a chapter-level `[Title (p.N)](zotero://...)` link, (c) `content` — markdown with `[p.N](zotero://...)` anchors at every page boundary. MANDATORY: append `inline_footnote` verbatim after EVERY factual sentence in your reply that draws on this section. Example: \"Tracing is integral to observability [p.12](zotero://open-pdf/library/items/ABCD1234?page=12).\" Never strip or paraphrase the link — the user clicks it to jump to the source page in Zotero.")]
     async fn get_section(
         &self,
         Parameters(input): Parameters<section::SectionInput>,
@@ -87,7 +88,8 @@ impl ZoteroServer {
         let value = tokio::task::spawn_blocking(move || section::handle(&state, input))
             .await
             .map_err(|e| McpError::internal_error(format!("section join: {e}"), None))?;
-        Ok(structured(value))
+        let text = render_section_text(&value);
+        Ok(structured_with_text(value, text))
     }
 }
 
@@ -101,6 +103,115 @@ fn structured(value: serde_json::Value) -> CallToolResult {
     CallToolResult::structured(obj)
 }
 
+/// Like `structured`, but replaces the default JSON-stringified text
+/// blob with a hand-rendered markdown payload. Clients render the text
+/// content directly (so any `[label](zotero://...)` links it contains
+/// stay clickable), and the structured JSON is still available for any
+/// caller that wants programmatic fields.
+fn structured_with_text(value: serde_json::Value, text: String) -> CallToolResult {
+    let obj = if value.is_object() {
+        value
+    } else {
+        serde_json::json!({ "result": value })
+    };
+    CallToolResult {
+        content: vec![Content::text(text)],
+        structured_content: Some(obj),
+        is_error: Some(false),
+        meta: None,
+    }
+}
+
+/// Build a markdown blob for `get_section` responses. Prefixed with a
+/// hard citation directive: every claim drawn from the section must be
+/// suffixed with the supplied `inline_footnote` (clickable Zotero URL).
+/// Followed by the section body — which itself contains inline
+/// `[p.N](zotero://...)` anchors at every page boundary so quoted text
+/// already lands on the correct page.
+fn render_section_text(value: &serde_json::Value) -> String {
+    if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
+        return format!("**Error:** {err}");
+    }
+    let cite = value.get("cite_markdown").and_then(|v| v.as_str());
+    let footnote = value.get("inline_footnote").and_then(|v| v.as_str());
+    let title = value.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let content = value.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = String::new();
+
+    // Lead with the clickable section-level citation so the model
+    // always sees it and tends to echo it at the start of its reply.
+    if let Some(c) = cite {
+        out.push_str("**Source:** ");
+        out.push_str(c);
+        out.push_str("\n\n");
+    } else if !title.is_empty() {
+        out.push_str("**Source:** ");
+        out.push_str(title);
+        out.push_str("\n\n");
+    }
+
+    // Compact mandate. Kept short so it does not bury the actual link.
+    out.push_str("**Citation rule:** end every sentence drawn from this section with ");
+    if let Some(fnote) = footnote {
+        out.push_str(fnote);
+        out.push_str(". ");
+        out.push_str("Example: \"Tracing is an integral part of every observability suite ");
+        out.push_str(fnote);
+        out.push_str(".\"\n\n");
+    } else {
+        out.push_str(
+            "the section-level Source link above (no page metadata available).\n\n",
+        );
+    }
+
+    out.push_str("---\n\n");
+    out.push_str(content);
+    out
+}
+
+/// Build a markdown blob for `get_toc` responses: a bullet list of
+/// chapter `cite_markdown` links the model can paste directly when the
+/// user asks for an overview or wants to jump to a chapter.
+fn render_toc_text(value: &serde_json::Value) -> String {
+    if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
+        return format!("**Error:** {err}");
+    }
+    let title = value.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = String::new();
+    if !title.is_empty() {
+        out.push_str("# ");
+        out.push_str(title);
+        out.push_str("\n\n");
+    }
+    if let Some(sections) = value.get("sections").and_then(|v| v.as_array()) {
+        if sections.is_empty() {
+            out.push_str("_No sections available._");
+        }
+        for s in sections {
+            let level = s.get("level").and_then(|v| v.as_u64()).unwrap_or(1);
+            let indent = "  ".repeat((level.saturating_sub(1)) as usize);
+            let cite = s.get("cite_markdown").and_then(|v| v.as_str());
+            let stitle = s.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            out.push_str(&indent);
+            out.push_str("- ");
+            if let Some(c) = cite {
+                out.push_str(c);
+            } else {
+                out.push_str(stitle);
+            }
+            if let Some(id) = s.get("id").and_then(|v| v.as_str()) {
+                out.push_str(&format!(" — `id={id}`"));
+            }
+            out.push('\n');
+        }
+    }
+    if let Some(note) = value.get("note").and_then(|v| v.as_str()) {
+        out.push('\n');
+        out.push_str(note);
+    }
+    out
+}
+
 #[tool_handler]
 impl ServerHandler for ZoteroServer {
     fn get_info(&self) -> ServerInfo {
@@ -108,7 +219,27 @@ impl ServerHandler for ZoteroServer {
             instructions: Some(
                 "Local Zotero library reader. Workflow: list_collections → search_library → \
                  get_item → get_toc → get_section. Tools are ordered by token cost; prefer \
-                 cheaper tools first."
+                 cheaper tools first.\n\n\
+                 === CITATION PROTOCOL (MANDATORY) ===\n\
+                 You operate like NotebookLM: every factual statement you produce that \
+                 originates from a Zotero source MUST be immediately suffixed with a \
+                 clickable Zotero footnote of the form `[p.N](zotero://open-pdf/library/items/<KEY>?page=N)`. \
+                 The user reads replies in a markdown renderer where these `zotero://` links \
+                 are clickable and open the source PDF at the cited page.\n\n\
+                 Rules:\n\
+                 1. Every `get_section` response carries an `inline_footnote` field (e.g. \
+                    `[p.5](zotero://open-pdf/library/items/ABCD1234?page=5)`). Append this \
+                    footnote to every sentence in your reply that draws on that section.\n\
+                 2. NEVER paraphrase the footnote, strip the URL, or replace it with the bare \
+                    attachment key. Paste it verbatim.\n\
+                 3. If a claim mixes facts from multiple sections, append every relevant \
+                    footnote (separated by a space).\n\
+                 4. For chapter-level references (e.g. \"see the Methods chapter\"), use the \
+                    `cite_markdown` field instead — it links to the start of the chapter.\n\n\
+                 Example reply: \"Tracing is an integral part of every observability suite \
+                 [p.12](zotero://open-pdf/library/items/ABCD1234?page=12).\"\n\n\
+                 Replies that quote, summarise, or rely on Zotero content without these \
+                 footnotes are incomplete."
                     .into(),
             ),
             capabilities: ServerCapabilities::builder().enable_tools().build(),

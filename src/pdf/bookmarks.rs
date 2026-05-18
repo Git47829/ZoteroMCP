@@ -13,7 +13,7 @@ use lopdf::{Document, Object};
 use slug::slugify;
 use tracing::warn;
 
-use crate::pdf::{SectionIndex, SectionIndexMap, TocEntry, TocSource};
+use crate::pdf::{SectionIndex, SectionIndexMap, TocEntry, TocSource, CACHE_SCHEMA_VERSION};
 use crate::pdf::splitter::BOILERPLATE_TITLES;
 
 /// Hard ceiling on PDF size we will hand to lopdf. Picked for ~8 GB
@@ -90,6 +90,8 @@ pub fn section_map_from_bookmarks(pdf_path: &Path) -> BookmarkOutcome {
             chunk_index: 0,
             byte_offset: 0,
             byte_len: 0,
+            start_page: None,
+            end_page: None,
         })
         .collect();
     if sections.is_empty() {
@@ -100,6 +102,7 @@ pub fn section_map_from_bookmarks(pdf_path: &Path) -> BookmarkOutcome {
         total_words: 0,
         source: TocSource::PdfBookmarks,
         md_relpath: None,
+        schema_version: CACHE_SCHEMA_VERSION,
     })
 }
 
@@ -137,6 +140,8 @@ fn walk_siblings(doc: &Document, start: &Object, level: u8, out: &mut Vec<TocEnt
                 title,
                 level,
                 word_estimate: 0,
+                start_page: None,
+                end_page: None,
             });
         }
 
