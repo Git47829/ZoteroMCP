@@ -1,1 +1,0 @@
-{"rustc":8730184584288912426,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[894917534355971740,"build_script_build",false,13393054085867071718]],"local":[{"RerunIfChanged":{"output":"release/build/ref-cast-db1f8506435182c8/output","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}
